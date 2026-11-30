@@ -32,7 +32,28 @@ test("agent files parse, and scouts are read-only", () => {
 
   const w = piCommand({ name: "bo", id: "id2", def: worker, placement: "split" }, undefined);
   assert.ok(!w.includes("--tools") && !w.includes("--no-mcp") && !w.includes("--"));
-  assert.deepEqual(w.slice(0, 4), ["env", "PI_REX_AGENT_ID=id2", "pi", "--session-id"]);
+  assert.deepEqual(w.slice(0, 4), ["pi", "--session-id", "id2", "--name"]);
+  // No `env` prefix: Windows has no env binary.
+  assert.ok(!w.includes("env"));
+  assert.equal(w[w.indexOf("--rex-agent-result") + 1], "id2");
+  const withResult = piCommand({ name: "bo", id: "id2", resultId: "res-1", def: worker, placement: "split" }, undefined);
+  assert.equal(withResult[withResult.indexOf("--rex-agent-result") + 1], "res-1");
+});
+
+test("a child pi reads its result id from argv, so it needs no env vars", (t) => {
+  const saved = process.argv.slice();
+  t.after(() => {
+    process.argv.length = 0;
+    process.argv.push(...saved);
+  });
+  const toolNames = () => {
+    const names = [];
+    extension({ registerFlag() {}, on() {}, registerTool: (tool) => names.push(tool.name), appendEntry() {}, exec() {} });
+    return names;
+  };
+  assert.ok(!toolNames().includes("ask_parent"), "a plain pi has no ask_parent tool");
+  process.argv.push("--rex-agent-result", "res-1");
+  assert.ok(toolNames().includes("ask_parent"), "a spawned subagent does");
 });
 
 test("rex resolves on Windows, where REX_BIN_DIR holds only the server", (t) => {
@@ -79,6 +100,7 @@ test("local floats target the parent pane's tab, not the active tab", async (t) 
   const calls = [];
   extension({
     on() {},
+    registerFlag() {},
     appendEntry() {},
     registerTool: (tool) => { if (tool.name === "agent_spawn") spawnAgent = tool.execute; },
     async exec(_bin, [command, ...rest]) {
@@ -109,6 +131,7 @@ test("parallel spawns reserve the first unused name for each definition", async 
   const pending = [];
   extension({
     on() {},
+    registerFlag() {},
     registerTool: (tool) => tools.set(tool.name, tool),
     exec: () => new Promise((_, reject) => pending.push(reject)),
   });

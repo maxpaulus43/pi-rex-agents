@@ -29,6 +29,8 @@ export function rexPath(env: NodeJS.ProcessEnv = process.env, win = process.plat
 
 const REX = rexPath();
 const SHELL = "com.superlogical.terminal.shell";
+// Windows has no `env` binary, and a Rex block has no env option, so the child id travels as a flag.
+const REX_FLAG = "rex-agent-result";
 const SCOUT_TOOLS = ["read", "grep", "find", "ls", "web_enable", "web_search", "fetch_content", "get_search_content", "source_check"];
 
 export interface AgentDef {
@@ -79,8 +81,7 @@ export function parseAgentFile(text: string, fallbackName: string): AgentDef {
 /** The command a child pane runs. Scouts get a read-only tool allowlist and no MCP tools. */
 export function piCommand(a: Agent, task: string | undefined, extPath?: string): string[] {
   const intro = `You are ${a.name}, a ${a.def.kind} subagent started by a parent agent. Your final message is returned to the parent. If you cannot continue without a decision, call ask_parent.`;
-  const args = ["env", `PI_REX_AGENT_ID=${a.id}`, "pi", "--session-id", a.id, "--name", a.name];
-  if (a.resultId) args.splice(2, 0, `PI_REX_RESULT_ID=${a.resultId}`);
+  const args = ["pi", "--session-id", a.id, "--name", a.name, `--${REX_FLAG}`, a.resultId ?? a.id];
   if (a.model) args.push("--model", a.model);
   if (a.thinking) args.push("--thinking", a.thinking);
   args.push("--append-system-prompt", `${intro}\n\n${a.def.prompt}`.trim());
@@ -145,11 +146,12 @@ export default function (pi: ExtensionAPI) {
   };
 
   // ---- child side: this pi was spawned by a parent ----
-  const childId = process.env.PI_REX_AGENT_ID;
-  if (childId) {
-    const resultId = process.env.PI_REX_RESULT_ID ?? childId;
+  pi.registerFlag(REX_FLAG, { type: "string", description: "Internal: result id for a pi-rex-agents subagent." });
+  // pi.getFlag() only has CLI values after load, but process.argv is complete now.
+  const flagAt = process.argv.indexOf(`--${REX_FLAG}`);
+  const resultId = flagAt > 0 ? process.argv[flagAt + 1] : undefined;
+  if (resultId) {
     const resultFile = join(getAgentDir(), "rex-agents", `${resultId}.md`);
-    if (resultId === childId) pi.on("session_start", () => rmSync(resultFile, { force: true }));
     pi.on("agent_end", (event) => {
       mkdirSync(dirname(resultFile), { recursive: true });
       writeFileSync(resultFile, lastAssistantText(event.messages));
