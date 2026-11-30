@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import extension, { parseAgentFile, piCommand } from "./index.ts";
+import extension, { parseAgentFile, piCommand, rexPath } from "./index.ts";
 
 test("agent files parse, and scouts are read-only", () => {
   const scout = parseAgentFile(readFileSync(new URL("./agents/scout.md", import.meta.url), "utf8"), "x");
@@ -31,6 +33,28 @@ test("agent files parse, and scouts are read-only", () => {
   const w = piCommand({ name: "bo", id: "id2", def: worker, placement: "split" }, undefined);
   assert.ok(!w.includes("--tools") && !w.includes("--no-mcp") && !w.includes("--"));
   assert.deepEqual(w.slice(0, 4), ["env", "PI_REX_AGENT_ID=id2", "pi", "--session-id"]);
+});
+
+test("rex resolves on Windows, where REX_BIN_DIR holds only the server", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-rex-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+
+  // Nothing to find: fall back to PATH lookup.
+  assert.equal(rexPath({ REX_BIN_DIR: bin }, true), "rex");
+  assert.equal(rexPath({}, true), "rex");
+
+  // Windows layout: bin holds rex-server.exe, rex.exe lives one directory up.
+  writeFileSync(join(root, "rex.exe"), "");
+  assert.equal(rexPath({ REX_BIN_DIR: bin }, true), join(root, "rex.exe"));
+
+  writeFileSync(join(bin, "rex.exe"), "");
+  assert.equal(rexPath({ REX_BIN_DIR: bin }, true), join(bin, "rex.exe"));
+
+  // POSIX keeps the extension-less name in REX_BIN_DIR.
+  writeFileSync(join(bin, "rex"), "");
+  assert.equal(rexPath({ REX_BIN_DIR: bin }, false), join(bin, "rex"));
 });
 
 test("local floats target the parent pane's tab, not the active tab", async (t) => {

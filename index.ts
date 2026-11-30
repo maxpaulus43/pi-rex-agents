@@ -11,7 +11,23 @@ import { MouseRegion, truncateToWidth, visibleWidth } from "@earendil-works/pi-t
 import { Type } from "typebox";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const REX = process.env.REX_BIN_DIR ? join(process.env.REX_BIN_DIR, "rex") : "rex";
+
+/**
+ * Rex puts the CLI in REX_BIN_DIR on macOS/Linux, but on Windows that folder only holds
+ * rex-server.exe — rex.exe sits one level up (or on PATH). Use the first that exists.
+ */
+export function rexPath(env: NodeJS.ProcessEnv = process.env, win = process.platform === "win32"): string {
+  const bin = env.REX_BIN_DIR;
+  if (!bin) return "rex";
+  const names = win ? ["rex.exe", "rex.com"] : ["rex"];
+  for (const dir of [bin, dirname(bin)]) for (const name of names) {
+    const path = join(dir, name);
+    if (existsSync(path)) return path;
+  }
+  return "rex";
+}
+
+const REX = rexPath();
 const SHELL = "com.superlogical.terminal.shell";
 const SCOUT_TOOLS = ["read", "grep", "find", "ls", "web_enable", "web_search", "fetch_content", "get_search_content", "source_check"];
 
