@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, type Usage } from "@earendil-works/pi-ai";
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { MouseRegion, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -100,6 +100,47 @@ const lastAssistantText = (messages: any[]) => {
   return (m.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
 };
 
+type ModelUsage = { provider: string; model: string; usage: Usage };
+
+/** Sum billed usage per model, counting the same entries as pi's session stats. */
+export function sumUsage(entries: any[]): ModelUsage[] {
+  const byModel = new Map<string, ModelUsage>();
+  for (const e of entries) {
+    const m = e.type === "message" ? e.message : undefined;
+    let row: { provider: string; model: string; usage?: Usage } | undefined;
+    if (m?.role === "assistant") row = { provider: m.provider, model: m.responseModel ?? m.model, usage: m.usage };
+    else if (e.type === "usage") row = e;
+    // No model is recorded for these; pi's /session groups them as "Tools/summaries" too.
+    else if (m?.role === "toolResult") row = { provider: "Tools", model: "summaries", usage: m.usage };
+    else if (e.type === "compaction" || e.type === "branch_summary") row = { provider: "Tools", model: "summaries", usage: e.usage };
+    if (!row?.usage) continue;
+    const key = `${row.provider}/${row.model}`;
+    const sum = byModel.get(key);
+    if (!sum) {
+      byModel.set(key, { provider: row.provider, model: row.model, usage: structuredClone(row.usage) });
+      continue;
+    }
+    const s = sum.usage, u = row.usage;
+    for (const k of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) s[k] += u[k];
+    for (const k of ["cacheWrite1h", "reasoning", "imageOutput"] as const) if (u[k] !== undefined) s[k] = (s[k] ?? 0) + u[k];
+    for (const k of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) s.cost[k] += u.cost[k];
+    s.cost.totalFromProvider = s.cost.totalFromProvider === true && u.cost.totalFromProvider === true;
+  }
+  return [...byModel.values()];
+}
+
+/** The handoff file: JSON from current children, plain text from older ones. */
+export function parseHandoff(raw: string): { text: string; usage: ModelUsage[] } {
+  try {
+    const h = JSON.parse(raw);
+    if (typeof h?.text === "string") {
+      const usage = Array.isArray(h.usage) ? h.usage.filter((u: any) => typeof u?.provider === "string" && typeof u.model === "string" && typeof u.usage?.cost?.total === "number") : [];
+      return { text: h.text, usage };
+    }
+  } catch {}
+  return { text: raw, usage: [] };
+}
+
 export default function (pi: ExtensionAPI) {
   const agents = new Map<string, Agent>();
   const watchers = new Map<string, ChildProcess>();
@@ -152,10 +193,25 @@ export default function (pi: ExtensionAPI) {
   const resultId = flagAt > 0 ? process.argv[flagAt + 1] : undefined;
   if (resultId) {
     const resultFile = join(getAgentDir(), "rex-agents", `${resultId}.md`);
-    pi.on("agent_end", (event) => {
+    // The parent reads each handoff once, when the pane closes, so report all usage since this launch's marker.
+    // The marker lives in the session, so it survives /reload.
+    let text = "";
+    const save = (ctx: ExtensionContext) => {
+      const entries = ctx.sessionManager.getEntries() as any[];
+      let start = entries.length;
+      while (start > 0 && !(entries[start - 1].customType === "rex-agent-launch" && entries[start - 1].data === resultId)) start--;
       mkdirSync(dirname(resultFile), { recursive: true });
-      writeFileSync(resultFile, lastAssistantText(event.messages));
+      writeFileSync(resultFile, JSON.stringify({ text, usage: sumUsage(entries.slice(start)) }));
+    };
+    pi.on("session_start", (event) => {
+      if (event.reason === "startup") pi.appendEntry("rex-agent-launch", resultId);
     });
+    pi.on("turn_end", (_event, ctx) => save(ctx));
+    pi.on("agent_end", (event, ctx) => {
+      text = lastAssistantText(event.messages);
+      save(ctx);
+    });
+    pi.on("session_shutdown", (_event, ctx) => save(ctx));
     // Close the pane once settled, unless the user aborted or this agent still waits on its own subagents.
     pi.on("agent_settled", (event, ctx) => {
       if (!event.aborted && ![...agents.values()].some((a) => a.alive) && !ctx.hasPendingMessages()) ctx.shutdown();
@@ -250,7 +306,10 @@ export default function (pi: ExtensionAPI) {
     showStatus();
     const closed = { ...a };
     let cleanupId: string | undefined;
-    const result = await readResult(closed).then((text) => {
+    const result = await readResult(closed).then((raw) => {
+      const { text, usage } = parseHandoff(raw);
+      // Older pi has no appendUsage; still deliver the result.
+      for (const u of usage) pi.appendUsage?.({ kind: "subagent", ...u, note: closed.name });
       // A resumed agent uses a new handoff file. Keep old or partially delivered replies.
       if (closed.resultId && text.length <= 50_000) {
         cleanupId = closed.resultId;

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import extension, { parseAgentFile, piCommand, rexPath } from "./index.ts";
+import extension, { parseAgentFile, parseHandoff, piCommand, rexPath, sumUsage } from "./index.ts";
 
 test("agent files parse, and scouts are read-only", () => {
   const scout = parseAgentFile(readFileSync(new URL("./agents/scout.md", import.meta.url), "utf8"), "x");
@@ -150,4 +150,27 @@ test("parallel spawns reserve the first unused name for each definition", async 
   const retry = assert.rejects(spawn("scout", "scout-1"), /launch failed/);
   pending[0](new Error("launch failed"));
   await retry;
+});
+
+test("child usage sums per model, and the handoff stays readable from older children", () => {
+  const u = (input, total, extra = {}) => ({ input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, ...extra, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } });
+  const msg = (message) => ({ type: "message", message });
+  const sums = sumUsage([
+    msg({ role: "user", content: "hi" }),
+    msg({ role: "assistant", provider: "a", model: "m", usage: u(10, 0.1, { reasoning: 2 }) }),
+    msg({ role: "assistant", provider: "a", model: "m", usage: u(20, 0.2) }),
+    msg({ role: "toolResult" }),
+    { type: "usage", kind: "subagent", provider: "b", model: "n", usage: u(5, 0.05) },
+    { type: "compaction", usage: u(7, 0.07) },
+  ]);
+  assert.deepEqual(sums.map((s) => [`${s.provider}/${s.model}`, s.usage.input, s.usage.totalTokens, s.usage.reasoning]), [
+    ["a/m", 30, 32, 2],
+    ["b/n", 5, 6, undefined],
+    ["Tools/summaries", 7, 8, undefined],
+  ]);
+  assert.ok(Math.abs(sums[0].usage.cost.total - 0.3) < 1e-12);
+
+  assert.deepEqual(parseHandoff(JSON.stringify({ text: "done", usage: [...sums, { bogus: 1 }] })), { text: "done", usage: sums });
+  assert.deepEqual(parseHandoff("plain reply"), { text: "plain reply", usage: [] });
+  assert.deepEqual(parseHandoff('{"not":"a handoff"}'), { text: '{"not":"a handoff"}', usage: [] });
 });
